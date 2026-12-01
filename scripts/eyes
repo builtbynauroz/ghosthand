@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# eyes: the whole screen for Claude Code. See it, read it, drive the real mouse and keyboard.
+#
+#   eyes on | off | pause | resume | status     the watcher (one capture a second, text read on change)
+#   eyes look [--grid]                          a fresh screenshot at one pixel per screen point (--grid: coordinates every 100)
+#   eyes zoom X Y W H                           a close-up of that region at full detail, gridded in screen points
+#   eyes read [--all]                           the text on screen, each line with its x,y
+#   eyes ax [--text] [--app NAME]               buttons, links and fields with their exact words and x,y
+#   eyes find TEXT [--app NAME]                 where TEXT is, as x,y to click
+#   eyes video [SECONDS] [--app NAME]           record a window with its sound (15 s; speakers silent): a sheet of
+#                                               timestamped frames, and a transcript of what was said
+#   eyes video URL                              a whole video from its address (YouTube or any site yt-dlp knows), an
+#                                               hour in minutes: a timed transcript, a frame at each change of picture
+#   eyes windows                                every window front to back, where it is and how much of it shows
+#   eyes raise APP [TITLE] | back               bring a window forward (out of hiding or the Dock); put back what was
+#                                               in front
+#   eyes volume [0-100|mute|unmute]             the Mac's output volume: show it, or set it
+#   eyes open URL [--app NAME]                  load URL in the tab being used (never a new tab); paced, then checked
+#   eyes pace URL                               wait for that site's turn before loading a page there (Reddit: 30 s
+#                                               apart, 12 per 10 minutes); refuses (exit 75) while it cools down
+#   eyes blocked [--app NAME]                   exit 75 and start a cool-down if the page says it's rate-limited
+#   eyes tab [TITLE] [--close] [--app NAME]     list a browser's tabs, switch to one, or close it (the tab strip only)
+#   eyes fresh                                  a new frame and its text now
+#   eyes mode [ghost|real]                      ghost (default): the AI's own cursor, your pointer untouched
+#   eyes fill LABEL TEXT --source FILE|URL|user  put TEXT in the field labelled LABEL, read back to confirm;
+#                                               --source names where the words were checked (never memory)
+#   eyes click-on TEXT [--nth N] [--app NAME]   find it and press, focus or click it exactly
+#   eyes press TEXT [--nth N] [--app NAME]      press it through Accessibility: no pointer, no focus change
+#   eyes move X Y | click [X Y] | dblclick [X Y] | rclick [X Y] | drag X1 Y1 X2 Y2
+#   eyes scroll DY [--at X,Y] | --to TEXT       scroll the page (DY > 0 down), or bring TEXT into view exactly
+#   eyes type TEXT | key COMBO [--app NAME]     e.g. key cmd+l, key escape, key shift+tab
+#   eyes wait --until REGEX | --change | --app NAME [--timeout S]
+#   eyes control on | off                       let eyes drive the mouse and keyboard, or not
+#
+# Coordinates are screen points, origin top-left. Each action prints the screen after it.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export EYES_DIR="${EYES_DIR:-$HOME/.cache/eyes}"
+BIN="$EYES_DIR/eyes-helper"
+SRC="$ROOT/native/eyes.swift"
+
+# The terminal Claude runs in: its own text is left out of what eyes reports.
+if [ -z "${EYES_SELF_APP:-}" ]; then
+  case "${TERM_PROGRAM:-}" in
+    Hyper) EYES_SELF_APP=Hyper ;;
+    iTerm.app) EYES_SELF_APP=iTerm2 ;;
+    Apple_Terminal) EYES_SELF_APP=Terminal ;;
+    ghostty) EYES_SELF_APP=Ghostty ;;
+    WezTerm) EYES_SELF_APP=WezTerm ;;
+    WarpTerminal) EYES_SELF_APP=Warp ;;
+    vscode) EYES_SELF_APP=Code ;;
+    *) EYES_SELF_APP="" ;;
+  esac
+fi
+export EYES_SELF_APP
+
+mkdir -p "$EYES_DIR"
+chmod 700 "$EYES_DIR"
+
+build() {
+  if [ -x "$BIN" ] && [ ! "$SRC" -nt "$BIN" ]; then return 0; fi
+  if ! command -v swiftc >/dev/null 2>&1; then
+    echo "eyes: needs Apple's Swift compiler; install it with: xcode-select --install" >&2
+    exit 1
+  fi
+  if ! swiftc -O -swift-version 5 "$SRC" -o "$BIN.new" 2>"$EYES_DIR/build.log"; then
+    tail -20 "$EYES_DIR/build.log" >&2
+    exit 1
+  fi
+  mv "$BIN.new" "$BIN"
+}
+
+running() { [ -f "$EYES_DIR/pid" ] && kill -0 "$(cat "$EYES_DIR/pid")" 2>/dev/null; }
+
+# Two eyes processes can't capture at once: macOS cuts one off and both stall. While eyes video records, it has
+# the screen alone, and the last capture stands.
+recording() { [ -f "$EYES_DIR/recording" ] && kill -0 "$(cat "$EYES_DIR/recording")" 2>/dev/null; }
+
+# A new frame and its text: from the watcher when it runs (at most ~2.5 s), else one capture.
+fresh() {
+  touch "$EYES_DIR/lease"
+  if recording; then return 0; fi
+  if running; then
+    touch "$EYES_DIR/tick"
+    for _ in $(seq 50); do
+      [ -f "$EYES_DIR/tick" ] || return 0
+      sleep 0.05
+    done
+  else
+    "$BIN" snap
+  fi
+}
+
+# Page loads are paced per site, and a rate-limit page stops everything there for a while. Every page load goes
+# through pace; scripts that open pages themselves (open -g) call `eyes pace URL` first and `eyes blocked` after.
+PACE_DIR="$EYES_DIR/pace"
+site() { printf '%s' "$1" | sed -E 's#^[a-zA-Z]+://##; s#[/?#].*##; s#^www\.##; s#^(.*\.)?reddit\.com$#reddit.com#'; }
+limits() {  # gap seconds, loads allowed per 10 minutes (0: no cap)
+  case "$1" in
+    reddit.com) echo "${EYES_PACE_REDDIT_GAP:-30} ${EYES_PACE_REDDIT_CAP:-12}" ;;
+    *) echo "${EYES_PACE_GAP:-3} 0" ;;
+  esac
+}
+pace() {
+  local host gap cap log cool now until n first last
+  host=$(site "$1"); read -r gap cap < <(limits "$host")
+  mkdir -p "$PACE_DIR"; log="$PACE_DIR/$host.log"; cool="$PACE_DIR/$host.cooldown"
+  now=$(date +%s)
+  if [ -f "$cool" ]; then
+    until=$(cut -d' ' -f1 "$cool")
+    if [ "$until" -gt "$now" ]; then
+      echo "eyes: $host is cooling down until $(date -r "$until" +%H:%M) after a rate limit; no page loads there till then" >&2
+      return 75
+    fi
+  fi
+  touch "$log"
+  if [ "$cap" -gt 0 ]; then
+    while :; do
+      now=$(date +%s)
+      n=$(awk -v t=$((now - 600)) '$1 > t' "$log" | wc -l | tr -d ' ')
+      [ "$n" -lt "$cap" ] && break
+      first=$(awk -v t=$((now - 600)) '$1 > t' "$log" | head -1)
+      echo "eyes: $cap loads on $host in 10 minutes; waiting $((first + 601 - now)) s" >&2
+      sleep $((first + 601 - now))
+    done
+  fi
+  last=$(tail -1 "$log"); now=$(date +%s)
+  if [ -n "$last" ] && [ $((now - last)) -lt "$gap" ]; then sleep $((gap - (now - last))); fi
+  date +%s >>"$log"
+  tail -100 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
+}
+# The page's own words for being throttled or blocked; a match starts a cool-down of 15 minutes, doubled for each
+# repeat within 2 hours.
+blocked() {
+  local text addr host cool now mins strikes
+  [ $# -gt 0 ] || set -- --app Firefox  # the same default as eyes open
+  text=$("$BIN" ax --text "$@" 2>/dev/null || true)
+  printf '%s' "$text" | grep -q -i -E "too many requests|whoa there, pardner|blocked by network security|you've been rate.?limited|rate limit exceeded" || return 0
+  addr=$(printf '%s' "$text" | grep -o -m1 'enter address = "[^"]*' | sed 's/enter address = "//')
+  host=$(site "${addr:-unknown}"); mkdir -p "$PACE_DIR"; cool="$PACE_DIR/$host.cooldown"; now=$(date +%s)
+  strikes=1
+  if [ -f "$cool" ] && [ $((now - $(cut -d' ' -f1 "$cool"))) -lt 7200 ]; then strikes=$(($(cut -d' ' -f2 "$cool") + 1)); fi
+  mins=$((15 * (1 << (strikes - 1)))); [ "$mins" -gt 240 ] && mins=240
+  echo "$((now + mins * 60)) $strikes" >"$cool"
+  echo "eyes: $host says it's rate-limiting us; no page loads there for $mins minutes (until $(date -r $((now + mins * 60)) +%H:%M))" >&2
+  return 75
+}
+
+cmd="${1:-status}"
+if [ $# -gt 0 ]; then shift; fi
+
+case "$cmd" in
+  dir)
+    echo "$EYES_DIR" ;;
+  on)
+    build
+    touch "$EYES_DIR/lease"
+    if recording; then touch "$EYES_DIR/on-after"; echo "eyes: a video is recording; watching starts when it ends"; exit 0; fi
+    rm -f "$EYES_DIR/stop"
+    if ! running; then
+      nohup "$BIN" watch "$@" >"$EYES_DIR/watch.log" 2>&1 </dev/null &
+      for _ in $(seq 60); do
+        [ -f "$EYES_DIR/state.json" ] && break
+        sleep 0.1
+      done
+    fi
+    echo "eyes: watching the screen" ;;
+  off)
+    touch "$EYES_DIR/stop"
+    if running; then kill "$(cat "$EYES_DIR/pid")" 2>/dev/null || true; fi
+    rm -f "$EYES_DIR"/{pid,latest.jpg,ocr.json,thumb.json,state.json,context.txt,tick,lease,actions.jsonl,video.jpg,video.txt,video.caf,video.wav}
+    rm -rf "$EYES_DIR/videos"
+    echo "eyes: off; its pictures and text are deleted" ;;
+  pause)
+    touch "$EYES_DIR/paused"
+    echo "eyes: paused; nothing is captured until: eyes resume" ;;
+  resume)
+    rm -f "$EYES_DIR/paused"
+    echo "eyes: watching the screen" ;;
+  control)
+    case "${1:-}" in
+      off) touch "$EYES_DIR/control-off"; echo "eyes: will not touch the mouse or keyboard" ;;
+      on) rm -f "$EYES_DIR/control-off"; echo "eyes: may drive the mouse and keyboard" ;;
+      *) echo "usage: eyes control on|off" >&2; exit 2 ;;
+    esac ;;
+  status)
+    build
+    if running; then echo "eyes: on (pid $(cat "$EYES_DIR/pid"))"; else echo "eyes: off"; fi
+    "$BIN" trust ;;
+  look)
+    build
+    fresh
+    if [ "${1:-}" = "--grid" ]; then echo "picture: $("$BIN" grid) (one pixel per screen point, grid every 100)"; else echo "picture: $EYES_DIR/latest.jpg (one pixel per screen point)"; fi
+    "$BIN" summary ;;
+  read | find)
+    build
+    fresh
+    "$BIN" "$cmd" "$@" ;;
+  fresh)
+    build
+    fresh ;;
+  video)
+    build
+    touch "$EYES_DIR/lease"
+    case "${1:-}" in *://*) exec "$BIN" video "$@" ;; esac  # a whole video from its address: nothing is recorded
+    echo $$ >"$EYES_DIR/recording"
+    watching=false
+    if running; then watching=true; kill "$(cat "$EYES_DIR/pid")" 2>/dev/null || true; sleep 0.3; fi
+    status=0
+    "$BIN" video "$@" || status=$?
+    rm -f "$EYES_DIR/recording"
+    if $watching || [ -f "$EYES_DIR/on-after" ]; then
+      rm -f "$EYES_DIR/on-after"
+      nohup "$BIN" watch >"$EYES_DIR/watch.log" 2>&1 </dev/null &
+    fi
+    exit "$status" ;;
+  pace)
+    [ -n "${1:-}" ] || { echo "usage: eyes pace URL" >&2; exit 2; }
+    pace "$1" || exit $? ;;
+  blocked)
+    build
+    blocked "$@" || exit $? ;;
+  open)
+    build
+    touch "$EYES_DIR/lease"
+    if [ -n "${1:-}" ]; then pace "$1" || exit $?; fi
+    "$BIN" open "$@"
+    sleep 2
+    blocked "${@:2}" || exit $? ;;
+  wait | summary | trust | front | pos | ax | mode | tab | zoom | volume | windows)
+    build
+    touch "$EYES_DIR/lease"
+    "$BIN" "$cmd" "$@" ;;
+  move | click | dblclick | rclick | drag | scroll | type | key | click-on | press | fill | raise | back)
+    build
+    touch "$EYES_DIR/lease"
+    [ "$cmd" = click-on ] && fresh  # aim from what is on screen now, not a second ago
+    "$BIN" "$cmd" "$@"
+    sleep 0.3
+    fresh
+    "$BIN" summary ;;
+  help | -h | --help)
+    sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0" ;;  # the whole header, however long it grows
+  *)
+    echo "eyes: unknown command $cmd (eyes help)" >&2
+    exit 2 ;;
+esac

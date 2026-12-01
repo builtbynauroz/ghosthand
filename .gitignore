@@ -1,0 +1,5 @@
+.DS_Store
+*.log
+.claude-plugin/types/
+agensi/dist/
+agensi/assets/drafts/

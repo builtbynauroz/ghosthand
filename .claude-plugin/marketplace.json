@@ -1,0 +1,6 @@
+{
+  "name": "ghosthand",
+  "description": "Claude Code sees your whole Mac screen live and drives any app with its own cursor while you keep working. It watches whole videos too.",
+  "owner": { "name": "builtbynauroz" },
+  "plugins": [{ "name": "eyes", "source": "./" }]
+}
