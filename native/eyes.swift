@@ -285,19 +285,27 @@ func ghostMouse(_ type: CGEventType, _ p: CGPoint, _ win: Win, _ button: CGMouse
 /// Set by --soft: click by posting to the app's process only (no real click; some pages won't count it).
 var softClicks = false
 
+/// The app in front now. NSWorkspace hears that it changed only while the run loop runs, which a command never does,
+/// so a wait that only slept kept reading the app from before: the browser came forward, and eyes, still seeing the
+/// terminal, gave up on it. The loop gets a moment before every read.
+func frontApp() -> NSRunningApplication? {
+    CFRunLoopRunInMode(.defaultMode, 0, false)
+    return NSWorkspace.shared.frontmostApplication
+}
+
 /// A real click for the AI cursor: the pointer hops to the spot, clicks with hardware events (so browsers count
 /// it as a person's gesture: file pickers, menus, anything), and hops straight back to where the person left it,
 /// in about 30 ms. The app that was in front gets the front back.
 func realClick(at p: CGPoint, button: CGMouseButton, count: Int) {
     let home = pointer()
-    let previous = NSWorkspace.shared.frontmostApplication
+    let previous = frontApp()
     let (down, up): (CGEventType, CGEventType) = button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
     source?.localEventsSuppressionInterval = 0
     // An app in the background spends the first click on coming forward, so it comes forward first.
-    if let owner = windowAt(p, windows()), owner.pid != Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0),
+    if let owner = windowAt(p, windows()), owner.pid != Int(frontApp()?.processIdentifier ?? 0),
        let app = NSRunningApplication(processIdentifier: pid_t(owner.pid)) {
       app.activate()
-      for _ in 0..<25 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid_t(owner.pid) { usleep(10_000) }
+      for _ in 0..<25 where frontApp()?.processIdentifier != pid_t(owner.pid) { usleep(10_000) }
       usleep(40_000)
     }
     CGWarpMouseCursorPosition(p)
@@ -312,11 +320,11 @@ func realClick(at p: CGPoint, button: CGMouseButton, count: Int) {
     // A real click brings its app forward, which happens a moment later; once it has, the person's app comes back
     // (unless the click was in it), so their typing never lands in the clicked app.
     guard let previous, windowAt(p, windows())?.pid != Int(previous.processIdentifier) else { return }
-    for _ in 0..<40 where NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.processIdentifier { usleep(10_000) }
+    for _ in 0..<40 where frontApp()?.processIdentifier == previous.processIdentifier { usleep(10_000) }
     for _ in 0..<3 {
         previous.activate()
         usleep(60_000)
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == previous.processIdentifier { break }
+        if frontApp()?.processIdentifier == previous.processIdentifier { break }
     }
 }
 
@@ -1724,13 +1732,13 @@ func pasteText(_ text: String) {
 /// the target app comes forward (the pointer stays where the person left it), the keys go in, and the app
 /// that was in front comes back. Returns that app, to give back.
 func borrowFront(_ pid: Int) throws -> NSRunningApplication? {
-    let previous = NSWorkspace.shared.frontmostApplication
+    let previous = frontApp()
     if previous?.processIdentifier == pid_t(pid) { return nil }
     guard let target = NSRunningApplication(processIdentifier: pid_t(pid)) else { throw failure("that app isn't running") }
     target.activate()
-    for _ in 0..<25 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid_t(pid) { usleep(20_000) }
+    for _ in 0..<25 where frontApp()?.processIdentifier != pid_t(pid) { usleep(20_000) }
     // Keys from here go to whatever is in front, and that may be a terminal: none go unless the target came forward.
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid) else {
+    guard frontApp()?.processIdentifier == pid_t(pid) else {
         throw failure("\(target.localizedName ?? "the app") didn't come forward, so no keys were sent")
     }
     usleep(60_000)
@@ -1748,7 +1756,7 @@ func giveBack(_ previous: NSRunningApplication?) {
 func bringForward(_ win: Win) throws {
     if fm.fileExists(atPath: file("control-off")) { throw failure("control is off (`eyes control on` turns it back on)") }
     guard let app = NSRunningApplication(processIdentifier: pid_t(win.pid)) else { throw failure("\(win.app) isn't running") }
-    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let front = frontApp()?.processIdentifier
     let kept = ((try? String(contentsOfFile: file("raised-from"), encoding: .utf8)) ?? "").split(separator: " ").compactMap { pid_t($0) }
     // While a window eyes raised is still in front, the app from before it stays the one to go back to.
     let from = kept.count == 2 && kept[1] == front ? kept[0] : front
@@ -1759,8 +1767,8 @@ func bringForward(_ win: Win) throws {
         AXUIElementPerformAction(node, kAXRaiseAction as CFString)
     }
     app.activate()
-    for _ in 0..<40 where NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier { usleep(20_000) }
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+    for _ in 0..<40 where frontApp()?.processIdentifier != app.processIdentifier { usleep(20_000) }
+    guard frontApp()?.processIdentifier == app.processIdentifier else {
         throw failure("macOS kept \(win.app) from coming forward")
     }
     usleep(250_000)  // a window coming out of the Dock is still growing back
@@ -2134,11 +2142,19 @@ case "open":
     }
     aimKeys(win.app)
     act("open", url, .keys, at: nil) {
+        // The browser comes forward before the address goes in, and any failure puts back what the bar showed: a bar
+        // holding an address that never loaded reads as a page that did, and the next action lands on the old page.
+        let previous = try borrowFront(win.pid)
+        let shown = axString(bar.ref, kAXValueAttribute)
+        func undo(_ message: String) -> NSError {
+            AXUIElementSetAttributeValue(bar.ref, kAXValueAttribute as CFString, shown as CFString)
+            giveBack(previous)
+            return failure(message)
+        }
         guard AXUIElementSetAttributeValue(bar.ref, kAXValueAttribute as CFString, url as CFString) == .success else {
-            throw failure("\(win.app) wouldn't take the address")
+            throw undo("\(win.app) wouldn't take the address")
         }
         _ = focusField(bar.ref)
-        let previous = try borrowFront(win.pid)
         // Return goes wherever the cursor is: anywhere but the address bar it presses a button or follows a link on
         // the page, so check first.
         var inBar = false
@@ -2147,10 +2163,7 @@ case "open":
             _ = focusField(bar.ref)
             usleep(60_000)
         }
-        guard inBar else {
-            giveBack(previous)
-            throw failure("the address bar didn't take the cursor, so Return wasn't pressed")
-        }
+        guard inBar else { throw undo("the address bar didn't take the cursor, so Return wasn't pressed") }
         keyPid = nil
         key("return")
         giveBack(previous)

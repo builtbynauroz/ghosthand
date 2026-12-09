@@ -1,6 +1,6 @@
 {
   "name": "eyes",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Claude sees your whole Mac screen live, reads it, and drives the real mouse and keyboard, with a live screen panel beside the chat.",
   "author": { "name": "builtbynauroz" },
   "homepage": "https://github.com/builtbynauroz/ghosthand",
